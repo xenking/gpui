@@ -858,10 +858,9 @@ impl PlatformWindow for WebWindow {
             TextInputStateChange::FocusLost => {
                 self.inner.ime_mirror.set_read_only(true);
             }
-            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
-                ImeMirror::schedule_sync(&self.inner);
-            }
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
         }
+        ImeMirror::schedule_sync(&self.inner);
     }
 
     fn prompt(

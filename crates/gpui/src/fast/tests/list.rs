@@ -1,17 +1,25 @@
 use crate::{
-    Element, ListAlignment, ListOffset, ListState, Styled, TestAppContext, VisualTestContext, div,
-    list, point, px, size,
+    AppContext, Context, Element, IntoElement, ListAlignment, ListOffset, ListState, Render,
+    Styled, TestAppContext, VisualTestContext, Window, div, list, point, px, size,
 };
 
-fn draw_list(cx: &mut VisualTestContext, state: &ListState, width: f32, padding: [f32; 2]) {
-    let [top, bottom] = padding;
-    cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, _| {
-        list(state.clone(), |_, _, _| {
+struct Rows(ListState, [f32; 2]);
+
+impl Render for Rows {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let [top, bottom] = self.1;
+        list(self.0.clone(), |_, _, _| {
             div().h(px(50.)).w_full().into_any()
         })
         .size_full()
         .pt(px(top))
         .pb(px(bottom))
+    }
+}
+
+fn draw_list(cx: &mut VisualTestContext, state: &ListState, width: f32, padding: [f32; 2]) {
+    cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, cx| {
+        cx.new(|_| Rows(state.clone(), padding)).into_any_element()
     });
 }
 

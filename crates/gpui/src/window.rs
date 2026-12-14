@@ -65,7 +65,6 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
-    thread::AccessError,
     time::Duration,
 };
 use uuid::Uuid;
@@ -355,7 +354,7 @@ thread_local! {
     /// Points to the current App's element arena during draw operations.
     /// This allows multiple test Apps to have isolated arenas, preventing
     /// cross-session corruption when the scheduler interleaves their tasks.
-    static CURRENT_ELEMENT_ARENA: Cell<Option<*const RefCell<Arena>>> = const { Cell::new(None) };
+    pub(crate) static CURRENT_ELEMENT_ARENA: Cell<Option<*const RefCell<Arena>>> = const { Cell::new(None) };
 }
 
 /// Whether a window draw is currently in progress on this thread.
@@ -369,7 +368,7 @@ thread_local! {
 /// message pumping in the Windows window procedure), instead of running a
 /// nested draw or panicking on the already-borrowed App.
 pub(crate) fn draw_in_progress() -> bool {
-    CURRENT_ELEMENT_ARENA.with(|current| current.get().is_some())
+    crate::fast::element_arena::draw_in_progress()
 }
 
 /// Allocates an element in the current arena. Uses the app-specific arena if one
@@ -378,7 +377,7 @@ pub(crate) fn draw_in_progress() -> bool {
 pub(crate) fn with_element_arena<R>(callback: impl FnOnce(&mut Arena) -> R) -> R {
     let mut callback = Some(callback);
     let mut result = None;
-    let access = with_element_arena_erased(&mut |arena| {
+    let access = crate::fast::element_arena::with_element_arena_erased(&mut |arena| {
         result = Some(callback.take().expect("arena callback runs once")(arena));
     });
     drop(callback);
@@ -404,19 +403,20 @@ pub(crate) struct ElementArenaScope {
     /// The entered arena: compared against the argument in `exit`, and
     /// dereferenced in `Drop` to end its scope (see the SAFETY note there).
     entered: *const RefCell<Arena>,
-    previous: Option<*const RefCell<Arena>>,
+    previous: crate::fast::element_arena::PreviousArena,
     exited: bool,
 }
 
 impl ElementArenaScope {
     /// Enter a scope where element allocations use the given arena.
-    pub(crate) fn enter(arena: &RefCell<Arena>) -> Self {
-        arena.borrow_mut().begin_scope();
-        let previous = CURRENT_ELEMENT_ARENA.with(|current| {
-            let prev = current.get();
-            current.set(Some(arena as *const RefCell<Arena>));
-            prev
-        });
+    ///
+    /// # Safety
+    /// Keep the arena alive and unmoved until drop. Drop guards in reverse entry order.
+    pub(crate) unsafe fn enter(arena: &RefCell<Arena>) -> Self {
+        let mut entered = arena.borrow_mut();
+        // SAFETY: The caller keeps the arena alive and scopes nested in order.
+        let previous = unsafe { crate::fast::element_arena::PreviousArena::enter(arena) };
+        entered.begin_scope();
         Self {
             entered: arena as *const RefCell<Arena>,
             previous,
@@ -454,9 +454,7 @@ impl Drop for ElementArenaScope {
         // keeps the arena's scope depth correct even when a draw panics; if this
         // only happened in `exit`, a panic between `enter` and `exit` would leave
         // the depth elevated and defer every future clear.
-        CURRENT_ELEMENT_ARENA.with(|current| {
-            current.set(self.previous);
-        });
+        self.previous.restore();
         // SAFETY: `entered` came from a `&RefCell<Arena>` in `enter`, and the
         // arena (owned by the `App` being drawn) outlives this guard on both the
         // normal and unwinding paths, since the guard is a local of the draw.
@@ -4396,7 +4394,9 @@ impl Window {
 
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
-        let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        // SAFETY: The App owns the arena throughout the draw. This stack-local
+        // guard is dropped before the draw returns or unwinds.
+        let arena_scope = unsafe { ElementArenaScope::enter(&cx.element_arena) };
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -9201,19 +9201,6 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
-    }
-}
-
-#[inline(never)]
-fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(), AccessError> {
-    if let Some(arena_pointer) = CURRENT_ELEMENT_ARENA.try_with(Cell::get)? {
-        // SAFETY: The pointer is valid for the duration of the draw operation
-        // that set it, and we're being called during that same draw.
-        let arena_cell = unsafe { &*arena_pointer };
-        callback(&mut arena_cell.borrow_mut());
-        Ok(())
-    } else {
-        ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
     }
 }
 

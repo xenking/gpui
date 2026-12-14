@@ -1055,7 +1055,8 @@ impl VisualTestContext {
         E: Element,
     {
         self.update(|window, cx| {
-            let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+            // SAFETY: The App owns the arena and this guard stays on the draw stack.
+            let arena_scope = unsafe { ElementArenaScope::enter(&cx.element_arena) };
 
             window.invalidator.set_phase(DrawPhase::Prepaint);
             let mut element = Drawable::new(f(window, cx));

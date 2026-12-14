@@ -1,6 +1,6 @@
 use crate::{
-    IntoElement, ListAlignment, ListOffset, ListState, Styled, TestAppContext, VisualTestContext,
-    div, list, point, px, size,
+    Element, ListAlignment, ListOffset, ListState, Styled, TestAppContext, VisualTestContext, div,
+    list, point, px, size,
 };
 
 fn draw_list(cx: &mut VisualTestContext, state: &ListState, width: f32, padding: [f32; 2]) {

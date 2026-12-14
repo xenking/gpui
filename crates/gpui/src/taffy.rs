@@ -189,6 +189,12 @@ pub(crate) struct Claim {
     node: NodeId,
 }
 
+impl Claim {
+    pub(crate) fn layout_id(&self) -> LayoutId {
+        self.node.into()
+    }
+}
+
 #[derive(Default)]
 struct LayoutCache {
     recording_depth: usize,
@@ -858,12 +864,15 @@ impl LayoutCache {
             requested > 0
         });
 
-        // Every node an element requested this frame had its children set to nodes also
-        // requested this frame, so an unrequested node's parent is unrequested too (or it
-        // has none). Clearing their children therefore detaches all of them without
-        // touching the live tree. Measure functions can hold on to anything, so they're
-        // dropped now rather than when the node is reused or removed.
+        // Prepainted branches can keep a parent alive after one of its children
+        // is discarded. Detach that edge and invalidate the parent before the
+        // child is recycled, just as when the parent requests new children.
         for &id in &self.free_nodes {
+            if let Some(parent) = taffy.parent(id)
+                && self.nodes[node_key(parent)].frame == self.frame
+            {
+                taffy.remove_child(parent, id).expect(EXPECT_MESSAGE);
+            }
             contexts.remove(node_key(id));
             if taffy.child_count(id) > 0 {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);

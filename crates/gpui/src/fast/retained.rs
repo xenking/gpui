@@ -487,6 +487,11 @@ impl Window {
     ) -> (Option<Rc<RetainedLayout>>, RecordedDependencies) {
         let keys = self.finish_recording_claimed_layout_keys(recording.keys);
         let dependencies = cx.finish_recording_dependencies(recording.dependencies);
+        // A prebuilt nested view can supply a root without requesting
+        // it inside this recording. Only its owner can retain those nodes.
+        if !keys.iter().rev().any(|key| key.layout_id() == root) {
+            return (None, dependencies);
+        }
         let layout = RetainedLayout {
             root,
             keys,

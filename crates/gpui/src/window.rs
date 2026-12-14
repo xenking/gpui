@@ -1240,7 +1240,7 @@ impl Frame {
         self.retained.clear();
         self.focus = None;
 
-        #[cfg(any(test, feature = "test-api"))]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.debug_bounds.clear();
             self.debug_bounds_records.clear();

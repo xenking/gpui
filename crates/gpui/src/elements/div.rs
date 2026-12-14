@@ -2383,6 +2383,7 @@ impl Interactivity {
 
                 if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
                     let scroll_handle_state = scroll_handle.0.borrow();
+                    cx.note_state_read(&scroll_handle_state.version);
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
@@ -2832,12 +2833,14 @@ impl Interactivity {
 
                         let was_hovered = hitbox.is_hovered(window);
                         let current_view = window.current_view();
+                        let subtrees = window.enclosing_retained_subtrees();
                         window.on_mouse_event({
                             let hitbox = hitbox.clone();
                             move |_: &MouseMoveEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture {
                                     let hovered = hitbox.is_hovered(window);
                                     if hovered != was_hovered {
+                                        window.invalidate_retained_subtrees(&subtrees);
                                         cx.notify(current_view)
                                     }
                                 }
@@ -2999,6 +3002,7 @@ impl Interactivity {
                     .cloned()
             });
             let current_view = window.current_view();
+            let subtrees = window.enclosing_retained_subtrees();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 let hovered = hitbox.is_hovered(window);
@@ -3008,6 +3012,7 @@ impl Interactivity {
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
                     if let Some(hover_state) = &hover_state {
                         hover_state.borrow_mut().element = hovered;
+                        window.invalidate_retained_subtrees(&subtrees);
                         cx.notify(current_view);
                     }
                 }
@@ -3021,6 +3026,7 @@ impl Interactivity {
                     .and_then(|element| element.hover_state.as_ref())
                     .cloned();
                 let current_view = window.current_view();
+                let subtrees = window.enclosing_retained_subtrees();
 
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                     let group_hovered = group_hitbox_id.is_hovered(window);
@@ -3030,6 +3036,7 @@ impl Interactivity {
                     if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
                         if let Some(hover_state) = &hover_state {
                             hover_state.borrow_mut().group = group_hovered;
+                            window.invalidate_retained_subtrees(&subtrees);
                             cx.notify(current_view);
                         }
                     }
@@ -3462,9 +3469,11 @@ impl Interactivity {
         if let Some(group_hitbox) = group_hitbox {
             let was_hovered = group_hitbox.is_hovered(window);
             let current_view = window.current_view();
+            let subtrees = window.enclosing_retained_subtrees();
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
+                    window.invalidate_retained_subtrees(&subtrees);
                     cx.notify(current_view);
                 }
             });
@@ -3486,6 +3495,7 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            let subtrees = window.enclosing_retained_subtrees();
             let scroll_max = self.scroll_max;
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
@@ -3541,6 +3551,7 @@ impl Interactivity {
                         scroll_offset.x = (scroll_offset.x + delta_x).clamp(-scroll_max.x, px(0.));
                     }
                     if *scroll_offset != old_scroll_offset {
+                        window.invalidate_retained_subtrees(&subtrees);
                         cx.notify(current_view);
                     }
                 }
@@ -4396,6 +4407,7 @@ struct ScrollHandleState {
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+    version: crate::fast::dependencies::StateVersion,
 }
 
 #[derive(Debug)]
@@ -4557,6 +4569,7 @@ impl ScrollHandle {
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     pub fn scroll_to_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
@@ -4567,6 +4580,7 @@ impl ScrollHandle {
     /// This scrolls the minimal amount to ensure that the child is the first visible element
     pub fn scroll_to_top_of_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
@@ -4624,9 +4638,15 @@ impl ScrollHandle {
         state.active_item = active_item;
     }
 
+    /// Marks the handle as scrolled from outside the element it tracks.
+    pub(crate) fn changed(&self) {
+        self.0.borrow().version.bump();
+    }
+
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.scroll_to_bottom = true;
     }
 
@@ -4635,6 +4655,7 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
+        state.version.bump_if(*state.offset.borrow() != position);
         *state.offset.borrow_mut() = position;
     }
 

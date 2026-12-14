@@ -180,8 +180,21 @@ struct CachedNode {
     stretched: bool,
 }
 
+/// Position in the official layout cache. A repeated scope can contain many
+/// anonymous siblings, so the path alone cannot identify a retained node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Claim {
+    scope: PathHash,
+    ordinal: usize,
+    node: NodeId,
+}
+
 #[derive(Default)]
 struct LayoutCache {
+    recording_depth: usize,
+    claims: Vec<Claim>,
+    changes: u64,
+    remeasures: u64,
     scopes: FxHashMap<PathHash, LayoutScope>,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
@@ -200,6 +213,103 @@ fn node_key(id: NodeId) -> DefaultKey {
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
 impl TaffyLayoutEngine {
+    pub(crate) fn record_claimed_keys(&mut self) -> usize {
+        self.cache.recording_depth += 1;
+        self.cache.claims.len()
+    }
+
+    pub(crate) fn finish_recording_claimed_keys(&mut self, start: usize) -> Vec<Claim> {
+        let cache = &mut self.cache;
+        cache.recording_depth -= 1;
+        if cache.recording_depth == 0 {
+            cache.claims.drain(start..).collect()
+        } else {
+            cache.claims[start..].to_vec()
+        }
+    }
+
+    /// A failed replay must not advance request cursors in the ancestor's walk.
+    pub(crate) fn try_keep_retained(&mut self, keys: &[Claim]) -> bool {
+        for (i, key) in keys.iter().enumerate() {
+            if !self.cache.claim(*key) {
+                self.release_kept(&keys[..i]);
+                return false;
+            }
+        }
+        if self.cache.recording_depth != 0 {
+            self.cache.claims.extend_from_slice(keys);
+        }
+        true
+    }
+
+    pub(crate) fn keep_retained(&mut self, keys: &[Claim]) {
+        for key in keys {
+            if self.cache.claim(*key) && self.cache.recording_depth != 0 {
+                self.cache.claims.push(*key);
+            }
+        }
+    }
+
+    pub(crate) fn release_kept(&mut self, keys: &[Claim]) {
+        let cache = &mut self.cache;
+        for key in keys.iter().rev() {
+            if let Some(scope) = cache.scopes.get_mut(&key.scope)
+                && scope.requested == key.ordinal + 1
+                && scope.nodes.get(key.ordinal) == Some(&key.node)
+            {
+                scope.requested -= 1;
+                cache.nodes[node_key(key.node)].frame = cache.frame.wrapping_sub(1);
+            }
+        }
+        if cache.recording_depth != 0 && cache.claims.ends_with(keys) {
+            cache.claims.truncate(cache.claims.len() - keys.len());
+        }
+    }
+
+    pub(crate) fn adopt_claimed(&mut self, keys: &[Claim]) {
+        if self.cache.recording_depth != 0 && !self.cache.claims.ends_with(keys) {
+            self.cache.claims.extend_from_slice(keys);
+        }
+    }
+
+    pub(crate) fn layout_changes(&self) -> u64 {
+        self.cache.changes
+    }
+
+    pub(crate) fn remeasures(&self) -> u64 {
+        self.cache.remeasures
+    }
+
+    pub(crate) fn relayout_in_place(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let absolute = self.absolute_layout(id, window.scale_factor());
+        // The parent already assigned a border box. Recomputing this child
+        // as a free-standing root would move descendants inside that box.
+        let requested = self.taffy.style(id.0).expect(EXPECT_MESSAGE).clone();
+        let given = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).size;
+        let mut held = requested.clone();
+        held.size = taffy::geometry::Size {
+            width: taffy::style::Dimension::length(given.width),
+            height: taffy::style::Dimension::length(given.height),
+        };
+        held.min_size = taffy::geometry::Size {
+            width: taffy::style::LengthPercentageAuto::length(given.width),
+            height: taffy::style::LengthPercentageAuto::length(given.height),
+        };
+        held.max_size = held.min_size;
+        held.box_sizing = taffy::style::BoxSizing::BorderBox;
+        self.taffy.set_style(id.0, held).expect(EXPECT_MESSAGE);
+        self.computed_layouts.insert(id);
+        self.compute_layout(id, available_space, window, cx);
+        self.taffy.set_style(id.0, requested).expect(EXPECT_MESSAGE);
+        self.absolute_layouts.insert(id, absolute);
+    }
+
     pub(crate) fn new() -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
@@ -218,7 +328,12 @@ impl TaffyLayoutEngine {
     pub(crate) fn clear_layout_cache(&mut self) {
         self.taffy.clear();
         self.contexts.clear();
-        self.cache = LayoutCache::default();
+        // A scale change during Render invalidates nodes, not the open
+        // recording scopes. They still close as the view stack unwinds.
+        let old = std::mem::take(&mut self.cache);
+        self.cache.recording_depth = old.recording_depth;
+        self.cache.claims = old.claims;
+        self.cache.changes = old.changes.wrapping_add(1);
         self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
@@ -244,6 +359,8 @@ impl TaffyLayoutEngine {
 
     /// Ends the frame: nodes that weren't requested during it are evicted.
     pub(crate) fn clear(&mut self) {
+        self.cache.claims.clear();
+        self.cache.recording_depth = 0;
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
         self.absolute_layouts.clear();
@@ -260,6 +377,7 @@ impl TaffyLayoutEngine {
     ) -> LayoutId {
         let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
         if self.contexts.remove(node_key(id)).is_some() {
+            self.cache.remeasures += 1;
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
         id.into()
@@ -306,6 +424,7 @@ impl TaffyLayoutEngine {
             false
         };
         if !reused {
+            self.cache.remeasures += 1;
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
         id.into()
@@ -325,6 +444,7 @@ impl TaffyLayoutEngine {
         let cache = &mut self.cache;
 
         let frame = cache.frame;
+        let path = scope;
         let scope = cache.scopes.entry(scope).or_default();
         let ordinal = scope.requested;
         scope.requested += 1;
@@ -339,14 +459,17 @@ impl TaffyLayoutEngine {
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
+                    cache.changes += 1;
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
                 }
             }
             if !taffy.child_ids(id).eq(children.iter().copied()) {
+                cache.changes += 1;
                 taffy.set_children(id, children).expect(EXPECT_MESSAGE);
             }
             id
         } else {
+            cache.changes += 1;
             let style = LayoutStyle::new(style, rem_size, scale_factor);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
@@ -373,6 +496,13 @@ impl TaffyLayoutEngine {
             id
         };
 
+        if cache.recording_depth != 0 {
+            cache.claims.push(Claim {
+                scope: path,
+                ordinal,
+                node: id,
+            });
+        }
         cache.nodes[node_key(id)].frame = frame;
         id
     }
@@ -695,6 +825,22 @@ impl TaffyLayoutEngine {
 }
 
 impl LayoutCache {
+    fn claim(&mut self, claim: Claim) -> bool {
+        let Some(scope) = self.scopes.get_mut(&claim.scope) else {
+            return false;
+        };
+        if scope.requested != claim.ordinal || scope.nodes.get(claim.ordinal) != Some(&claim.node) {
+            return false;
+        }
+        let node = &mut self.nodes[node_key(claim.node)];
+        if node.frame == self.frame {
+            return false;
+        }
+        node.frame = self.frame;
+        scope.requested += 1;
+        true
+    }
+
     fn evict_unrequested(
         &mut self,
         taffy: &mut TaffyTree,

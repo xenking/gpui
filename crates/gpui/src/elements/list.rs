@@ -71,6 +71,7 @@ struct StateInner {
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
+    version: crate::fast::dependencies::StateVersion,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -320,6 +321,7 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
+            version: Default::default(),
         })))
     }
 
@@ -378,6 +380,7 @@ impl ListState {
 
     fn reset_with_size_hint(&self, count: usize, size_hint: Option<Size<Pixels>>) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.reset = true;
         state.measuring_behavior.reset();
         state.set_scroll_anchor(None);
@@ -408,6 +411,7 @@ impl ListState {
     fn remeasure_items_with_scroll_anchor(&self, range: Range<usize>, mode: ScrollAnchorMode) {
         let state = &mut *self.0.borrow_mut();
 
+        state.version.bump();
         if let Some(anchor) = state.scroll_anchor.as_mut()
             && range.contains(&anchor.position.item_ix)
         {
@@ -495,6 +499,7 @@ impl ListState {
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
         let state = &mut *self.0.borrow_mut();
+        state.version.bump();
 
         let mut spliced_count = 0;
         let replacements = focus_handles.into_iter().map(|focus_handle| {
@@ -544,6 +549,7 @@ impl ListState {
 
         let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        state.version.bump();
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -576,6 +582,7 @@ impl ListState {
     /// growing (e.g. during streaming).
     pub fn scroll_to_end(&self) {
         let state = &mut *self.0.borrow_mut();
+        state.version.bump();
         let item_count = state.items.summary().count;
         state.set_scroll_anchor(Some(ListOffset {
             item_ix: item_count,
@@ -592,6 +599,7 @@ impl ListState {
             self.pause_following_tail();
         }
         let state = &mut *self.0.borrow_mut();
+        state.version.bump();
 
         match mode {
             FollowMode::Normal => {
@@ -620,6 +628,8 @@ impl ListState {
     /// diagram) and the current position should stay put rather than snapping
     /// to the end.
     pub fn pause_following_tail(&self) {
+        let following = self.0.borrow().follow_state != FollowState::Normal;
+        self.0.borrow().version.bump_if(following);
         let state = &mut *self.0.borrow_mut();
         if state.follow_state.is_following()
             && let Some(anchor) = state.scroll_anchor.as_mut()
@@ -647,12 +657,20 @@ impl ListState {
 
     /// Scroll the list to the given offset
     pub fn scroll_to(&self, scroll_top: ListOffset) {
-        self.0.borrow_mut().scroll_to(scroll_top);
+        let mut state = self.0.borrow_mut();
+        let before = state.scroll_anchor;
+        let follow = state.follow_state;
+        state.scroll_to(scroll_top);
+        state.version.bump_if(
+            follow != state.follow_state
+                || before.is_none_or(|a| scroll_top.moves_from(Some(a.position), &a.pending)),
+        );
     }
 
     /// Scrolls until the item is fully visible, pausing tail-following away from the end.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
         let state = &mut *self.0.borrow_mut();
+        state.version.bump();
 
         let item_count = state.items.summary().count;
         if ix >= item_count {
@@ -757,6 +775,7 @@ impl ListState {
     /// as items in the overdraw get measured, and help offset scroll position changes accordingly.
     pub fn scrollbar_drag_started(&self) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.scrollbar_drag_start_height = Some(state.items.summary().height);
     }
 
@@ -764,6 +783,7 @@ impl ListState {
     ///
     /// See `scrollbar_drag_started`.
     pub fn scrollbar_drag_ended(&self) {
+        self.0.borrow().version.bump();
         self.0.borrow_mut().scrollbar_drag_start_height.take();
     }
 
@@ -779,6 +799,7 @@ impl ListState {
 
     /// Set the offset from the scrollbar
     pub fn set_offset_from_scrollbar(&self, point: Point<Pixels>) {
+        self.0.borrow().version.bump();
         self.0.borrow_mut().set_offset_from_scrollbar(point);
     }
 
@@ -933,6 +954,7 @@ impl StateInner {
             );
         }
 
+        self.version.bump();
         cx.notify(current_view);
     }
 
@@ -1510,6 +1532,7 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
+        cx.note_state_read(&self.state.0.borrow().version);
         let layout_id = match self.sizing_behavior {
             ListSizingBehavior::Infer => {
                 let mut style = Style::default();

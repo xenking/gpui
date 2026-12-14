@@ -805,6 +805,9 @@ impl HitboxId {
     ///
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
+        if let Some(hovered) = window.note_hover_read(self) {
+            return hovered;
+        }
         // If this hitbox has captured the pointer, it's always considered hovered
         if window.captured_hitbox == Some(self) {
             return true;
@@ -827,7 +830,7 @@ impl HitboxId {
         self.hit_test(window)
     }
 
-    fn hit_test(self, window: &Window) -> bool {
+    pub(crate) fn hit_test(self, window: &Window) -> bool {
         let hit_test = &window.mouse_hit_test;
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
             if self == *id {
@@ -1007,6 +1010,14 @@ pub(crate) struct ElementIdStack {
 }
 
 impl ElementIdStack {
+    pub(crate) fn from_ids(ids: &[ElementId]) -> Self {
+        let mut stack = Self::default();
+        for id in ids {
+            stack.push(id.clone());
+        }
+        stack
+    }
+
     pub(crate) fn push(&mut self, id: ElementId) {
         self.hashes.push(self.hash().extend(&id));
         self.ids.push(id);
@@ -1041,27 +1052,29 @@ impl std::ops::Deref for ElementIdStack {
 }
 
 pub(crate) struct DeferredDraw {
-    current_view: EntityId,
-    priority: usize,
-    parent_node: DispatchNodeId,
-    element_id_stack: ElementIdStack,
-    text_style_stack: Vec<TextStyleRefinement>,
-    content_mask: Option<ContentMask<Pixels>>,
-    rem_size: Pixels,
-    element: Option<AnyElement>,
-    absolute_offset: Point<Pixels>,
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
+    pub(crate) enclosing_retained: crate::fast::retained::EnclosingRetained,
+    pub(crate) current_view: EntityId,
+    pub(crate) priority: usize,
+    pub(crate) parent_node: DispatchNodeId,
+    pub(crate) element_id_stack: ElementIdStack,
+    pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    pub(crate) content_mask: Option<ContentMask<Pixels>>,
+    pub(crate) rem_size: Pixels,
+    pub(crate) element: Option<AnyElement>,
+    pub(crate) absolute_offset: Point<Pixels>,
+    pub(crate) prepaint_range: Range<PrepaintStateIndex>,
+    pub(crate) paint_range: Range<PaintIndex>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
-    accessed_entities: FxHashSet<EntityId>,
+    pub(crate) accessed_entities: FxHashSet<EntityId>,
 }
 
 pub(crate) struct Frame {
+    pub(crate) retained: crate::fast::retained::RetainedSubtrees,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
-    accessed_element_states: Vec<(GlobalElementId, TypeId)>,
+    pub(crate) accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
@@ -1086,15 +1099,15 @@ pub(crate) struct Frame {
     pub(crate) tab_stops: TabStopMap,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct PrepaintStateIndex {
-    hitboxes_index: usize,
-    native_view_hitboxes_index: usize,
-    tooltips_index: usize,
-    deferred_draws_index: usize,
-    dispatch_tree_index: usize,
-    accessed_element_states_index: usize,
-    line_layout_index: LineLayoutIndex,
+    pub(crate) hitboxes_index: usize,
+    pub(crate) native_view_hitboxes_index: usize,
+    pub(crate) tooltips_index: usize,
+    pub(crate) deferred_draws_index: usize,
+    pub(crate) dispatch_tree_index: usize,
+    pub(crate) accessed_element_states_index: usize,
+    pub(crate) line_layout_index: LineLayoutIndex,
 }
 
 /// A retry also needs state that isn't part of a cached view's prepaint range.
@@ -1150,19 +1163,19 @@ impl PrepaintCheckpoint {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct PaintIndex {
-    scene_index: usize,
+    pub(crate) scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
-    debug_bounds_index: usize,
-    mouse_listeners_index: usize,
-    input_handlers_index: usize,
-    window_control_hitboxes_index: usize,
-    cursor_styles_index: usize,
-    accessed_element_states_index: usize,
-    tab_handle_index: usize,
-    line_layout_index: LineLayoutIndex,
-    painted_images_index: usize,
+    pub(crate) debug_bounds_index: usize,
+    pub(crate) mouse_listeners_index: usize,
+    pub(crate) input_handlers_index: usize,
+    pub(crate) window_control_hitboxes_index: usize,
+    pub(crate) cursor_styles_index: usize,
+    pub(crate) accessed_element_states_index: usize,
+    pub(crate) tab_handle_index: usize,
+    pub(crate) line_layout_index: LineLayoutIndex,
+    pub(crate) painted_images_index: usize,
 }
 
 impl Frame {
@@ -1203,6 +1216,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            retained: crate::fast::retained::RetainedSubtrees::default(),
         }
     }
 
@@ -1223,9 +1237,10 @@ impl Frame {
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
+        self.retained.clear();
         self.focus = None;
 
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "test-api"))]
         {
             self.debug_bounds.clear();
             self.debug_bounds_records.clear();
@@ -1688,9 +1703,10 @@ pub struct Window {
     ///
     /// This is used by `with_rem_size` to allow rendering an element tree with
     /// a given rem size.
-    rem_size_override_stack: SmallVec<[Pixels; 8]>,
+    pub(crate) rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
-    layout_engine: Option<TaffyLayoutEngine>,
+    pub(crate) layout_engine: Option<TaffyLayoutEngine>,
+    pub(crate) retained_state: crate::fast::retained::RetainedState,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
@@ -1760,7 +1776,7 @@ pub struct Window {
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
-    captured_hitbox: Option<HitboxId>,
+    pub(crate) captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2900,6 +2916,7 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
+            retained_state: crate::fast::retained::RetainedState::new(cx),
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
@@ -4323,6 +4340,7 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
+        crate::fast::dependencies::read_pointer(self);
         self.mouse_position
     }
 
@@ -4362,6 +4380,7 @@ impl Window {
 
     /// The current state of the keyboard's modifiers
     pub fn modifiers(&self) -> Modifiers {
+        crate::fast::dependencies::read_keys(self);
         self.modifiers
     }
 
@@ -4378,6 +4397,7 @@ impl Window {
 
     /// The current state of the keyboard's capslock
     pub fn capslock(&self) -> Capslock {
+        crate::fast::dependencies::read_keys(self);
         self.capslock
     }
 
@@ -4474,7 +4494,8 @@ impl Window {
             .rev()
             .find_map(|h| h.take())
         {
-            let accepts_text_input = input_handler.accepts_text_input(self, cx);
+            let accepts_text_input =
+                cx.querying_input_handler(|cx| input_handler.accepts_text_input(self, cx));
             self.platform_window.set_input_handler(input_handler);
             self.focus.filter(|_| accepts_text_input)
         } else {
@@ -4491,6 +4512,7 @@ impl Window {
                 });
         }
 
+        self.finish_retained_frame();
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
@@ -4610,6 +4632,7 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        self.retained_state.note_notified(&views);
         for entity in views.drain() {
             self.mark_view_dirty(entity);
         }
@@ -4939,6 +4962,7 @@ impl Window {
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
+                    let recording = self.begin_deferred_retained_prepaint(deferred_draw_ix, cx);
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
@@ -4954,6 +4978,7 @@ impl Window {
                     });
                     self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
                         accessed_entities;
+                    self.finish_deferred_retained(recording, cx);
                     self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
                 } else {
                     cx.entities.extend_accessed(
@@ -5003,6 +5028,8 @@ impl Window {
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
+                let recording =
+                    self.begin_deferred_retained_paint(&deferred_draw.enclosing_retained, cx);
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
                         window.with_content_mask(content_mask, |window| {
@@ -5013,6 +5040,7 @@ impl Window {
                     })
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
+                self.finish_deferred_retained(recording, cx);
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
             }
@@ -5097,6 +5125,7 @@ impl Window {
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
+                    enclosing_retained: Default::default(),
                 }),
         );
     }
@@ -5575,6 +5604,7 @@ impl Window {
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
+            enclosing_retained: self.next_frame.retained.open_records(),
         });
     }
 
@@ -6642,7 +6672,9 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.rendered_entity_stack.push(id);
+        crate::fast::dependencies::enter_drawing_view(self, id);
         let result = f(self);
+        crate::fast::dependencies::leave_drawing_view(self);
         self.rendered_entity_stack.pop();
         result
     }
@@ -6715,7 +6747,8 @@ impl Window {
     fn apply_text_input_configuration(&mut self, cx: &mut App) {
         let configuration = match self.platform_window.take_input_handler() {
             Some(mut input_handler) => {
-                let configuration = input_handler.text_input_configuration(self, cx);
+                let configuration = cx
+                    .querying_input_handler(|cx| input_handler.text_input_configuration(self, cx));
                 self.platform_window.set_input_handler(input_handler);
                 configuration
             }
@@ -6936,6 +6969,7 @@ impl Window {
             self.refresh();
         }
 
+        let ambient = crate::fast::dependencies::AmbientInput::of(self);
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.
@@ -7055,6 +7089,7 @@ impl Window {
             }
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
+        ambient.stamp_changes(self, cx);
 
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);

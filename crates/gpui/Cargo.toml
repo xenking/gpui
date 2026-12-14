@@ -21,6 +21,8 @@ links = "gpui"
 workspace = true
 
 [features]
+# Keep unchanged views across frame boundaries in Desktop.
+desktop-retention = []
 default = ["font-kit", "wayland", "x11"]
 test-support = [
     "headless-renderer",

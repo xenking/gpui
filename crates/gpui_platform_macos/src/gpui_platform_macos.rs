@@ -71,7 +71,7 @@ impl NSStringExt for *mut AnyObject {
             if cstr.is_null() {
                 ""
             } else {
-                CStr::from_ptr(cstr).to_str().unwrap()
+                CStr::from_ptr(cstr).to_str().unwrap_or_default()
             }
         }
     }

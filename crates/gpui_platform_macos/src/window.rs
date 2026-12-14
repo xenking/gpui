@@ -4271,9 +4271,13 @@ where
     let mut lock = window_state.as_ref().lock();
     if let Some(mut input_handler) = lock.input_handler.take() {
         drop(lock);
-        let result = f(&mut input_handler);
+        // An unwind across AppKit's NSTextInputClient boundary would abort the process.
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut input_handler)));
         window_state.lock().input_handler = Some(input_handler);
-        Some(result)
+        result
+            .inspect_err(|_| log::error!("Failed to handle an AppKit text input event"))
+            .ok()
     } else {
         None
     }

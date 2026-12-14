@@ -391,6 +391,32 @@ pub struct Path {
 }
 
 impl Path {
+    /// The path's monotone curves, in logical pixels.
+    pub fn curves(&self) -> &[PathCurve] {
+        &self.curves
+    }
+
+    /// Apply a positive uniform scale followed by a translation in logical pixels.
+    /// This preserves contour winding and avoids rebuilding a cached outline.
+    pub fn placed(&self, scale: f32, translation: Point<Pixels>) -> Self {
+        assert!(scale.is_finite() && scale > 0.0);
+        let offset = point(f32::from(translation.x), f32::from(translation.y));
+        let curves = self
+            .curves
+            .iter()
+            .map(|curve| {
+                let mut placed = curve.scaled(scale);
+                placed.p0 += offset;
+                placed.p1 += offset;
+                placed
+            })
+            .collect();
+        Self {
+            curves,
+            even_odd: self.even_odd,
+        }
+    }
+
     pub(crate) fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
         Self {
             curves: curves.into(),
@@ -407,6 +433,24 @@ impl Path {
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
         crate::path_winding::bin(&self.curves, self.even_odd, scale)
     }
+}
+
+#[test]
+fn placed_path_matches_a_fresh_quadratic_outline() {
+    let build = |scale: f32, dx: f32, dy: f32| {
+        let at = |x: f32, y: f32| point(px(x * scale + dx), px(y * scale + dy));
+        let mut path = PathBuilder::fill();
+        path.move_to(at(1., 1.));
+        path.curve_to(at(4., 5.), at(3., 2.));
+        path.line_to(at(2., 7.));
+        path.close();
+        path.build().unwrap()
+    };
+    let original = build(1., 0., 0.);
+    let placed = original.placed(0.5, point(px(-12.25), px(8.5)));
+    assert!(!placed.curves().is_empty());
+    assert_eq!(placed.curves(), build(0.5, -12.25, 8.5).curves());
+    assert_eq!(original.curves(), build(1., 0., 0.).curves());
 }
 
 /// A path's contours as monotone curves, collected by [`PathBuilder`].

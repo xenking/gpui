@@ -844,15 +844,11 @@ impl PlatformWindow for WebWindow {
         // On desktop, the DOM input remains the keyboard event receiver even
         // when GPUI focuses a read-only surface. Blurring it would also disable
         // hardware shortcuts, unlike a native window.
-        if self.inner.touch_input {
-            match change {
-                TextInputStateChange::FocusGained => self.inner.show_virtual_keyboard(),
-                TextInputStateChange::FocusLost => self.hide_soft_keyboard(),
-                TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
-            }
-            return;
-        }
         match change {
+            TextInputStateChange::FocusGained if self.inner.touch_input => {
+                self.inner.show_virtual_keyboard();
+            }
+            TextInputStateChange::FocusLost if self.inner.touch_input => self.hide_soft_keyboard(),
             TextInputStateChange::FocusGained => {
                 self.inner.ime_mirror.set_read_only(false);
                 if !self.inner.ime_mirror.is_focused() {
@@ -862,7 +858,9 @@ impl PlatformWindow for WebWindow {
             TextInputStateChange::FocusLost => {
                 self.inner.ime_mirror.set_read_only(true);
             }
-            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
+                ImeMirror::schedule_sync(&self.inner);
+            }
         }
     }
 

@@ -1777,20 +1777,21 @@ impl App {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
         self.spawn(async move |cx: &mut AsyncApp| {
-            cx.update(|cx| {
-                if cx.quitting {
-                    anyhow::bail!("app is quitting");
-                }
-                cx.open_window_sync(options, build_root_view)
-            })
+            cx.update(|cx| cx.open_window_sync(options, build_root_view))
         })
     }
 
-    pub(crate) fn open_window_sync<V: 'static + Render>(
+    /// Open a window before returning to the event loop. Use this when a native
+    /// host must finish installing its root view before handing off control.
+    /// Prefer [`App::open_window`] where the caller can await the handle.
+    pub fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
+        if self.quitting {
+            anyhow::bail!("app is quitting");
+        }
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
@@ -4133,6 +4134,9 @@ mod test {
     async fn open_window_rejects_requests_while_quitting(cx: &mut TestAppContext) {
         let async_app = cx.update(|cx| cx.to_async());
         cx.update(|cx| cx.quitting = true);
+        let sync_request = cx
+            .update(|cx| cx.open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
+        assert_eq!(sync_request.unwrap_err().to_string(), "app is quitting");
         let app_request =
             cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
         let async_request =

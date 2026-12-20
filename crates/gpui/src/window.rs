@@ -909,6 +909,7 @@ pub(crate) struct PrepaintStateIndex {
 
 /// A retry also needs state that isn't part of a cached view's prepaint range.
 struct PrepaintCheckpoint {
+    retained_len: usize,
     index: PrepaintStateIndex,
     a11y: Option<a11y::A11yCheckpoint>,
 }
@@ -917,6 +918,7 @@ impl PrepaintCheckpoint {
     fn begin(window: &mut Window) -> Self {
         Self {
             index: window.prepaint_index(),
+            retained_len: window.next_frame.retained.records.len(),
             a11y: window
                 .a11y
                 .is_active()
@@ -925,7 +927,11 @@ impl PrepaintCheckpoint {
     }
 
     fn finish<T, E>(self, window: &mut Window, result: &Result<T, E>) {
-        let Self { index, a11y } = self;
+        let Self {
+            index,
+            a11y,
+            retained_len,
+        } = self;
         if let Some(checkpoint) = a11y {
             if result.is_err() {
                 window.a11y.rollback(checkpoint);
@@ -953,6 +959,16 @@ impl PrepaintCheckpoint {
         frame.tooltip_requests.truncate(tooltips_index);
         frame.deferred_draws.truncate(deferred_draws_index);
         frame.dispatch_tree.truncate(dispatch_tree_index);
+        for record in frame.retained.records.drain(retained_len..) {
+            if frame
+                .retained
+                .by_id
+                .get(&record.id)
+                .is_some_and(|index| *index >= retained_len)
+            {
+                frame.retained.by_id.remove(&record.id);
+            }
+        }
         frame
             .accessed_element_states
             .truncate(accessed_element_states_index);
@@ -4297,7 +4313,7 @@ impl Window {
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
         let native_start = self.next_frame.native_view_hitboxes.len();
-        self.prepaint_deferred_draws(cx);
+        self.prepaint_deferred_draws(0, cx);
         let deferred_native_views = native_start..self.next_frame.native_view_hitboxes.len();
         let prepainted_count = self.next_frame.deferred_draws.len();
 
@@ -4320,6 +4336,9 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
+        if self.next_frame.deferred_draws.len() > prepainted_count {
+            self.prepaint_deferred_draws(prepainted_count, cx);
+        }
         let order = self.deferred_draw_traversal_order();
         self.next_frame
             .prepare_hitboxes(&order, prepainted_count, deferred_native_views);
@@ -4328,6 +4347,9 @@ impl Window {
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
         let paint_start = self.window_profiler.now();
+        self.next_frame
+            .dispatch_tree
+            .commit_listeners(&mut self.rendered_frame.dispatch_tree);
         self.invalidator.set_phase(DrawPhase::Paint);
         root_element.paint(self, cx);
 
@@ -4452,7 +4474,7 @@ impl Window {
         None
     }
 
-    fn prepaint_deferred_draws(&mut self, cx: &mut App) {
+    fn prepaint_deferred_draws(&mut self, mut round_start: usize, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
         // Process deferred draws in multiple rounds to support nesting.
@@ -4466,7 +4488,6 @@ impl Window {
         // shifts the indices of nested draws, causing reused subtrees to graft
         // the wrong deferred draws and panic in the dispatch tree.
         let deferred_hitboxes_start = self.next_frame.hitboxes.len();
-        let mut round_start = 0;
         let mut depth = 0;
         loop {
             let round_end = self.next_frame.deferred_draws.len();
@@ -4639,7 +4660,7 @@ impl Window {
 
         let reused_subtree = self.next_frame.dispatch_tree.reuse_subtree(
             range.start.dispatch_tree_index..range.end.dispatch_tree_index,
-            &mut self.rendered_frame.dispatch_tree,
+            &self.rendered_frame.dispatch_tree,
             self.focus,
         );
 
@@ -7519,6 +7540,9 @@ impl Window {
 
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        if self.rendered_frame.dispatch_tree.len() == 0 {
+            return Vec::new();
+        }
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         dispatch_tree
@@ -7541,7 +7565,7 @@ impl Window {
     pub fn bindings_for_action(&self, action: &dyn Action) -> Vec<KeyBinding> {
         self.rendered_frame
             .dispatch_tree
-            .bindings_for_action(action, &self.rendered_frame.dispatch_tree.context_stack)
+            .bindings_for_action(action, &self.context_stack())
     }
 
     /// Returns the highest precedence key binding that invokes an action on the currently focused
@@ -7549,10 +7573,7 @@ impl Window {
     pub fn highest_precedence_binding_for_action(&self, action: &dyn Action) -> Option<KeyBinding> {
         self.rendered_frame
             .dispatch_tree
-            .highest_precedence_binding_for_action(
-                action,
-                &self.rendered_frame.dispatch_tree.context_stack,
-            )
+            .highest_precedence_binding_for_action(action, &self.context_stack())
     }
 
     /// Returns the key bindings for an action in a context.
@@ -8085,6 +8106,9 @@ impl Window {
     /// which will trigger hover states and tooltips.
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_mouse_move(&mut self, position: Point<Pixels>, cx: &mut App) {
+        if let Some(window) = self.platform_window.as_test() {
+            window.restore_cursor_visibility();
+        }
         let event = PlatformInput::MouseMove(MouseMoveEvent {
             position,
             modifiers: self.modifiers,

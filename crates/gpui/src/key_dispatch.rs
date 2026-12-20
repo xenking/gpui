@@ -68,6 +68,7 @@ pub(crate) struct DispatchNodeId(pub(crate) usize);
 
 pub(crate) struct DispatchTree {
     node_stack: Vec<DispatchNodeId>,
+    pending_listeners: Vec<(DispatchNodeId, DispatchNodeId)>,
     pub(crate) context_stack: Vec<KeyContext>,
     view_stack: Vec<EntityId>,
     pub(crate) nodes: Vec<DispatchNode>,
@@ -199,6 +200,7 @@ impl DispatchTree {
     pub(crate) fn new(keymap: Rc<RefCell<Keymap>>, action_registry: Rc<ActionRegistry>) -> Self {
         Self {
             node_stack: Vec::new(),
+            pending_listeners: Vec::new(),
             context_stack: Vec::new(),
             view_stack: Vec::new(),
             nodes: Vec::new(),
@@ -211,6 +213,7 @@ impl DispatchTree {
 
     pub(crate) fn clear(&mut self) {
         self.node_stack.clear();
+        self.pending_listeners.clear();
         self.context_stack.clear();
         self.view_stack.clear();
         self.nodes.clear();
@@ -302,8 +305,8 @@ impl DispatchTree {
         self.node_stack.pop();
     }
 
-    pub(crate) fn move_node(&mut self, source: &mut DispatchNode) {
-        self.push_node();
+    pub(crate) fn reuse_node(&mut self, id: DispatchNodeId, source: &DispatchNode) {
+        let target = self.push_node();
         if let Some(context) = source.context.clone() {
             self.set_key_context(context);
         }
@@ -314,16 +317,37 @@ impl DispatchTree {
             self.set_view_id(view_id);
         }
 
-        let target = self.active_node();
-        target.key_listeners = mem::take(&mut source.key_listeners);
-        target.action_listeners = mem::take(&mut source.action_listeners);
-        target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+        if !source.key_listeners.is_empty()
+            || !source.action_listeners.is_empty()
+            || !source.modifiers_changed_listeners.is_empty()
+        {
+            self.pending_listeners.push((id, target));
+        }
+    }
+
+    pub(crate) fn commit_listeners(&mut self, previous: &mut Self) {
+        for (old, new) in self.pending_listeners.drain(..) {
+            let source = &mut previous.nodes[old.0];
+            let target = &mut self.nodes[new.0];
+            target.key_listeners = mem::take(&mut source.key_listeners);
+            target.action_listeners = mem::take(&mut source.action_listeners);
+            target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+        }
+    }
+
+    pub(crate) fn clear_paint_state(&mut self, range: Range<usize>) {
+        for node in &mut self.nodes[range] {
+            node.key_listeners.clear();
+            node.action_listeners.clear();
+            node.modifiers_changed_listeners.clear();
+            node.context = None;
+        }
     }
 
     pub(crate) fn reuse_subtree(
         &mut self,
         old_range: Range<usize>,
-        source: &mut Self,
+        source: &Self,
         focus: Option<FocusId>,
     ) -> ReusedSubtree {
         let new_range = self.nodes.len()..self.nodes.len() + old_range.len();
@@ -332,7 +356,7 @@ impl DispatchTree {
         let mut source_stack = vec![];
         for (source_node_id, source_node) in source
             .nodes
-            .iter_mut()
+            .iter()
             .enumerate()
             .skip(old_range.start)
             .take(old_range.len())
@@ -351,7 +375,7 @@ impl DispatchTree {
             if source_node.focus_id.is_some() && source_node.focus_id == focus {
                 contains_focus = true;
             }
-            self.move_node(source_node);
+            self.reuse_node(source_node_id, source_node);
         }
 
         while !source_stack.is_empty() {
@@ -377,6 +401,13 @@ impl DispatchTree {
             }
         }
         self.nodes.truncate(index);
+        while self
+            .pending_listeners
+            .last()
+            .is_some_and(|(_, target)| target.0 >= index)
+        {
+            self.pending_listeners.pop();
+        }
     }
 
     pub(crate) fn on_key_event(&mut self, listener: KeyListener) {

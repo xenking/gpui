@@ -459,7 +459,11 @@ impl Window {
             let gap_id = gap_record.id.clone();
 
             let segment_start = self.prepaint_index();
-            self.copy_prepaint_segment(cursor.clone()..gap_range.start.clone(), &mut dispatch);
+            let mut gap_start = gap_range.start.clone();
+            gap_start.dispatch_tree_index -= 1;
+            let parent =
+                self.rendered_frame.dispatch_tree.nodes[gap_start.dispatch_tree_index].parent;
+            self.copy_prepaint_segment(cursor.clone()..gap_start, &mut dispatch);
             copied.extend(self.copy_records(
                 next_record..gap.record,
                 &cursor,
@@ -469,19 +473,16 @@ impl Window {
             ));
 
             // The gap hangs off the dispatch node it hung off last frame.
-            let parent =
-                self.rendered_frame.dispatch_tree.nodes[gap_range.start.dispatch_tree_index].parent;
             dispatch.unwind_to(parent, &mut self.next_frame.dispatch_tree);
             let inherited =
                 self.enter_gap(&gap_id, &rebuild, context.content_mask, context.opacity);
             // What its element's prepaint does, inside the view around it.
             let bounds = self.layout_bounds(gap.layout_id);
             self.element_id_stack.push(gap.element_id());
-            let node = self.next_frame.dispatch_tree.push_node();
-            let prepaint =
+            let (node, prepaint) = self.prepaint_dispatch_node(gap.layout_id, |window| {
                 gap.view
-                    .prepaint_view(Some(&gap.global_id), bounds, &mut gap.layout, self, cx);
-            self.next_frame.dispatch_tree.pop_node();
+                    .prepaint_view(Some(&gap.global_id), bounds, &mut gap.layout, window, cx)
+            });
             self.element_id_stack.pop();
             gap.prepainted = Some((node, prepaint));
             self.leave_gap(inherited);
@@ -574,7 +575,7 @@ impl Window {
 
         let contains_focus = dispatch.copy(
             range.start.dispatch_tree_index..range.end.dispatch_tree_index,
-            &mut self.rendered_frame.dispatch_tree,
+            &self.rendered_frame.dispatch_tree,
             &mut self.next_frame.dispatch_tree,
             self.focus,
         );
@@ -746,6 +747,7 @@ fn copy_record(
     anchor: usize,
 ) -> RetainedSubtree {
     RetainedSubtree {
+        groups: record.groups.clone(),
         id: record.id.clone(),
         prepaint_range,
         paint_range: record.paint_range.clone(),
@@ -786,14 +788,14 @@ impl OpenDispatchCopy {
     fn copy(
         &mut self,
         range: Range<usize>,
-        source: &mut DispatchTree,
+        source: &DispatchTree,
         target: &mut DispatchTree,
         focus: Option<FocusId>,
     ) -> bool {
         self.stretches.push((range.clone(), target.len()));
         let mut contains_focus = false;
         for index in range {
-            let node = &mut source.nodes[index];
+            let node = &source.nodes[index];
             while let Some(&open) = self.open.last() {
                 if node.parent == Some(open) {
                     break;
@@ -805,7 +807,7 @@ impl OpenDispatchCopy {
             if node.focus_id.is_some() && node.focus_id == focus {
                 contains_focus = true;
             }
-            target.move_node(node);
+            target.reuse_node(DispatchNodeId(index), node);
         }
         contains_focus
     }

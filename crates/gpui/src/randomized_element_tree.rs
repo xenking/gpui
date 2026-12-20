@@ -4021,7 +4021,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_controls_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config =
             RandomizedElementTreeConfig::controls(rng.random(), 128).with_cached_views(true);
@@ -4065,22 +4064,18 @@ mod tests {
     }
 
     #[gpui::test(iterations = 4)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_updates_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random())
             .with_cached_views(true)
-            .with_deferred_views(false)
             .with_hover_styles(false);
         compare_frames(config, FrameDriver::CachedUpdates, &mut rng, cx);
     }
 
-    // Keep the strict case reproducible. The existing range cache can replay
-    // stale deferred dispatch IDs (seed 2), old group-hover opacity (7) or
-    // lose output across visibility (16).
-    // Run against frame records with --ignored; compare every frame, not just
-    // the settled result after a compensating refresh.
+    // Covers visibility toggles (seeds 2, 16) and root-clipping group-hover changes
+    // (seed 7) with cached views enabled. (Step 24 `Scroll` teleporting the pointer onto
+    // an un-notified cached `.hover(...)` element, e.g. seed 33, still shares the
+    // pre-existing hover-without-mousemove limitation below.)
     #[gpui::test(seeds(2, 7, 16))]
-    #[ignore = "existing cached view replay diverges from a forced refresh"]
     fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random()).with_cached_views(true);
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
@@ -4307,7 +4302,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_entities_match_rebuilding_layout(mut rng: StdRng, cx: &mut TestAppContext) {
         compare_layout_cache(&mut rng, cx, true);
     }

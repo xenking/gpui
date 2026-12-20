@@ -1,9 +1,11 @@
 use crate::{
-    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Empty, Entity,
+    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity,
     EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
-    RenderOnce, StyleRefinement, WeakEntity, Window,
+    RenderOnce, Style, StyleRefinement, WeakEntity,
 };
+use crate::{Empty, Window};
 use anyhow::Result;
+use refineable::Refineable;
 use std::{
     any::{TypeId, type_name},
     fmt,
@@ -107,7 +109,7 @@ impl<V: 'static + Render> IntoElement for Entity<V> {
     type Element = ViewElement<Entity<V>>;
 
     fn into_element(self) -> Self::Element {
-        ViewElement::with_type_name(self.clone(), type_name::<V>()).rebuildable(self.into())
+        ViewElement::with_type_name(self, type_name::<V>())
     }
 
     #[inline(never)]
@@ -121,7 +123,7 @@ impl IntoElement for AnyView {
 
     fn into_element(self) -> Self::Element {
         let view_type_name = self.view_type_name;
-        ViewElement::with_type_name(self.clone(), view_type_name).rebuildable(self)
+        ViewElement::with_type_name(self, view_type_name)
     }
 }
 
@@ -177,14 +179,8 @@ mod any_view {
         cx: &mut App,
     ) -> AnyElement {
         let view = view.clone().downcast::<V>().unwrap();
-        // Record the view's Render type name so the accessibility debug dump can
-        // attribute nodes to the view that produced them.
         #[cfg(debug_assertions)]
-        window
-            .a11y
-            .view_type_names
-            .insert(view.entity_id(), std::any::type_name::<V>());
-        cx.entities.render_next(view.entity_id());
+        window.record_a11y_view_type(view.entity_id(), std::any::type_name::<V>());
         view.update(cx, |view, cx| view.render(window, cx).into_any_element())
     }
 }
@@ -235,7 +231,6 @@ impl<T: Render> View for Entity<T> {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        cx.entities.render_next(self.entity_id());
         self.update(cx, |this, cx| {
             Render::render(this, window, cx).into_any_element()
         })
@@ -260,10 +255,9 @@ impl<T: Render> Entity<T> {
 /// into layout, prepaint, and paint. Constructed via [`ViewElement::new`].
 #[doc(hidden)]
 pub struct ViewElement<V: View> {
-    pub(crate) view: Option<V>,
-    pub(crate) entity_id: Option<EntityId>,
-    pub(crate) cached_style: Option<StyleRefinement>,
-    pub(crate) rebuild: crate::fast::splice::RebuildHandle,
+    view: Option<V>,
+    entity_id: Option<EntityId>,
+    cached_style: Option<StyleRefinement>,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -286,7 +280,6 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
-            rebuild: Default::default(),
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -312,14 +305,14 @@ impl<V: View> ViewElement<V> {
 
 #[cfg(not(gpui_hot_reload))]
 #[inline]
-pub(crate) fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
     view.render(window, cx).into_any_element()
 }
 
 /// Every view and component render passes through this hot-patchable boundary, so the
 /// patched code for that render and everything it calls runs on the next frame.
 #[cfg(gpui_hot_reload)]
-pub(crate) fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
     #[inline(never)]
     fn render_view_impl<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
         view.render(window, cx).into_any_element()
@@ -329,8 +322,8 @@ pub(crate) fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -
 }
 
 impl<V: View> Element for ViewElement<V> {
-    type RequestLayoutState = crate::fast::retained::ViewLayoutState;
-    type PrepaintState = crate::fast::retained::ViewPrepaintState;
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = Option<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
@@ -346,23 +339,36 @@ impl<V: View> Element for ViewElement<V> {
 
     fn request_layout(
         &mut self,
-        id: Option<&GlobalElementId>,
+        _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        #[cfg(feature = "profiler")]
-        let start = self.entity_id.map(|_| window.window_profiler.begin_view());
-        let result = self.request_view_layout(id, window, cx);
-        #[cfg(feature = "profiler")]
-        if let Some(start) = start {
-            window.window_profiler.end_view(
+        if let Some(entity_id) = self.entity_id {
+            // Stateful path: create a reactive boundary.
+            #[cfg(feature = "profiler")]
+            let start = window.begin_view_profile();
+            let view = &mut self.view;
+            let layout = request_layout_view(
+                entity_id,
+                self.cached_style.as_ref(),
+                window,
+                cx,
+                &mut |window, cx| render_view(view.take().unwrap(), window, cx),
+            );
+            #[cfg(feature = "profiler")]
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::RequestLayout,
             );
+            layout
+        } else {
+            // Stateless path: isolate subtree via type name (no entity identity).
+            request_layout_component(type_name::<V>(), window, cx, &mut |window, cx| {
+                render_view(self.view.take().unwrap(), window, cx)
+            })
         }
-        result
     }
 
     fn prepaint(
@@ -373,19 +379,30 @@ impl<V: View> Element for ViewElement<V> {
         element: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Self::PrepaintState {
-        #[cfg(feature = "profiler")]
-        let start = self.entity_id.map(|_| window.window_profiler.begin_view());
-        let result = self.prepaint_view(global_id, bounds, element, window, cx);
-        #[cfg(feature = "profiler")]
-        if let Some(start) = start {
-            window.window_profiler.end_view(
+    ) -> Option<AnyElement> {
+        if let Some(entity_id) = self.entity_id {
+            // Stateful path.
+            #[cfg(feature = "profiler")]
+            let start = window.begin_view_profile();
+            let prepainted = window.prepaint_view(
+                entity_id,
+                global_id,
+                bounds,
+                element,
+                cx,
+                &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
+            );
+            #[cfg(feature = "profiler")]
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::Prepaint,
             );
+            prepainted
+        } else {
+            // Stateless path: just prepaint the element.
+            prepaint_component(type_name::<V>(), element, window, cx)
         }
-        result
     }
 
     fn paint(
@@ -398,16 +415,26 @@ impl<V: View> Element for ViewElement<V> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        #[cfg(feature = "profiler")]
-        let start = self.entity_id.map(|_| window.window_profiler.begin_view());
-        self.paint_view(global_id, element, window, cx);
-        #[cfg(feature = "profiler")]
-        if let Some(start) = start {
-            window.window_profiler.end_view(
+        if let Some(entity_id) = self.entity_id {
+            // Stateful path.
+            #[cfg(feature = "profiler")]
+            let start = window.begin_view_profile();
+            window.paint_view(
+                entity_id,
+                self.cached_style.is_some(),
+                global_id,
+                element,
+                cx,
+            );
+            #[cfg(feature = "profiler")]
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::Paint,
             );
+        } else {
+            // Stateless path: just paint the element.
+            paint_component(std::any::type_name::<V>(), element, window, cx);
         }
     }
 }
@@ -419,4 +446,69 @@ impl Render for EmptyView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         Empty
     }
+}
+
+#[inline(never)]
+fn request_layout_view(
+    entity_id: EntityId,
+    cached_style: Option<&StyleRefinement>,
+    window: &mut Window,
+    cx: &mut App,
+    render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+) -> (LayoutId, Option<AnyElement>) {
+    window.with_rendered_view(entity_id, |window| {
+        let caching_disabled = window.is_inspector_picking(cx);
+        match cached_style {
+            Some(style) if !caching_disabled => {
+                let mut root_style = Style::default();
+                root_style.refine(style);
+                let layout_id = window.request_layout(root_style, None, cx);
+                (layout_id, None)
+            }
+            _ => {
+                let mut element = render(window, cx);
+                let layout_id = element.request_layout(window, cx);
+                (layout_id, Some(element))
+            }
+        }
+    })
+}
+
+#[inline(never)]
+fn request_layout_component(
+    name: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+) -> (LayoutId, Option<AnyElement>) {
+    window.with_id(ElementId::from(name), |window| {
+        let mut element = render(window, cx);
+        let layout_id = element.request_layout(window, cx);
+        (layout_id, Some(element))
+    })
+}
+
+#[inline(never)]
+fn prepaint_component(
+    name: &'static str,
+    element: &mut Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    window.with_id(ElementId::from(name), |window| {
+        element.as_mut().unwrap().prepaint(window, cx);
+    });
+    Some(element.take().unwrap())
+}
+
+#[inline(never)]
+fn paint_component(
+    name: &'static str,
+    element: &mut Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.with_id(ElementId::Name(name.into()), |window| {
+        element.as_mut().unwrap().paint(window, cx);
+    });
 }

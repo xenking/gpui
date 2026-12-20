@@ -1,6 +1,8 @@
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
+    Style, Window,
+    element::PathHash,
+    size,
     util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
@@ -166,8 +168,9 @@ struct AbsoluteLayout {
 /// a reused node's style, children and measure function are always brought up to date.
 #[derive(Default)]
 struct LayoutScope {
-    /// How many of `nodes` were requested this frame.
+    /// How many of `nodes` were requested in `frame`.
     requested: usize,
+    frame: u64,
     nodes: SmallVec<[NodeId; 4]>,
 }
 
@@ -180,28 +183,10 @@ struct CachedNode {
     stretched: bool,
 }
 
-/// Position in the official layout cache. A repeated scope can contain many
-/// anonymous siblings, so the path alone cannot identify a retained node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Claim {
-    scope: PathHash,
-    ordinal: usize,
-    node: NodeId,
-}
-
-impl Claim {
-    pub(crate) fn layout_id(&self) -> LayoutId {
-        self.node.into()
-    }
-}
-
-#[derive(Default)]
 struct LayoutCache {
-    recording_depth: usize,
-    claims: Vec<Claim>,
-    changes: u64,
-    remeasures: u64,
     scopes: FxHashMap<PathHash, LayoutScope>,
+    /// Scopes requested for the first time during the current frame.
+    requested_scopes: Vec<PathHash>,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
@@ -212,6 +197,19 @@ struct LayoutCache {
     scale_factor: Option<f32>,
 }
 
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            scopes: FxHashMap::default(),
+            requested_scopes: Vec::new(),
+            nodes: SecondaryMap::new(),
+            free_nodes: Vec::new(),
+            frame: 1,
+            scale_factor: None,
+        }
+    }
+}
+
 fn node_key(id: NodeId) -> DefaultKey {
     KeyData::from_ffi(id.into()).into()
 }
@@ -219,103 +217,6 @@ fn node_key(id: NodeId) -> DefaultKey {
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
 impl TaffyLayoutEngine {
-    pub(crate) fn record_claimed_keys(&mut self) -> usize {
-        self.cache.recording_depth += 1;
-        self.cache.claims.len()
-    }
-
-    pub(crate) fn finish_recording_claimed_keys(&mut self, start: usize) -> Vec<Claim> {
-        let cache = &mut self.cache;
-        cache.recording_depth -= 1;
-        if cache.recording_depth == 0 {
-            cache.claims.drain(start..).collect()
-        } else {
-            cache.claims[start..].to_vec()
-        }
-    }
-
-    /// A failed replay must not advance request cursors in the ancestor's walk.
-    pub(crate) fn try_keep_retained(&mut self, keys: &[Claim]) -> bool {
-        for (i, key) in keys.iter().enumerate() {
-            if !self.cache.claim(*key) {
-                self.release_kept(&keys[..i]);
-                return false;
-            }
-        }
-        if self.cache.recording_depth != 0 {
-            self.cache.claims.extend_from_slice(keys);
-        }
-        true
-    }
-
-    pub(crate) fn keep_retained(&mut self, keys: &[Claim]) {
-        for key in keys {
-            if self.cache.claim(*key) && self.cache.recording_depth != 0 {
-                self.cache.claims.push(*key);
-            }
-        }
-    }
-
-    pub(crate) fn release_kept(&mut self, keys: &[Claim]) {
-        let cache = &mut self.cache;
-        for key in keys.iter().rev() {
-            if let Some(scope) = cache.scopes.get_mut(&key.scope)
-                && scope.requested == key.ordinal + 1
-                && scope.nodes.get(key.ordinal) == Some(&key.node)
-            {
-                scope.requested -= 1;
-                cache.nodes[node_key(key.node)].frame = cache.frame.wrapping_sub(1);
-            }
-        }
-        if cache.recording_depth != 0 && cache.claims.ends_with(keys) {
-            cache.claims.truncate(cache.claims.len() - keys.len());
-        }
-    }
-
-    pub(crate) fn adopt_claimed(&mut self, keys: &[Claim]) {
-        if self.cache.recording_depth != 0 && !self.cache.claims.ends_with(keys) {
-            self.cache.claims.extend_from_slice(keys);
-        }
-    }
-
-    pub(crate) fn layout_changes(&self) -> u64 {
-        self.cache.changes
-    }
-
-    pub(crate) fn remeasures(&self) -> u64 {
-        self.cache.remeasures
-    }
-
-    pub(crate) fn relayout_in_place(
-        &mut self,
-        id: LayoutId,
-        available_space: Size<AvailableSpace>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let absolute = self.absolute_layout(id, window.scale_factor());
-        // The parent already assigned a border box. Recomputing this child
-        // as a free-standing root would move descendants inside that box.
-        let requested = self.taffy.style(id.0).expect(EXPECT_MESSAGE).clone();
-        let given = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).size;
-        let mut held = requested.clone();
-        held.size = taffy::geometry::Size {
-            width: taffy::style::Dimension::length(given.width),
-            height: taffy::style::Dimension::length(given.height),
-        };
-        held.min_size = taffy::geometry::Size {
-            width: taffy::style::LengthPercentageAuto::length(given.width),
-            height: taffy::style::LengthPercentageAuto::length(given.height),
-        };
-        held.max_size = held.min_size;
-        held.box_sizing = taffy::style::BoxSizing::BorderBox;
-        self.taffy.set_style(id.0, held).expect(EXPECT_MESSAGE);
-        self.computed_layouts.insert(id);
-        self.compute_layout(id, available_space, window, cx);
-        self.taffy.set_style(id.0, requested).expect(EXPECT_MESSAGE);
-        self.absolute_layouts.insert(id, absolute);
-    }
-
     pub(crate) fn new() -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
@@ -334,12 +235,7 @@ impl TaffyLayoutEngine {
     pub(crate) fn clear_layout_cache(&mut self) {
         self.taffy.clear();
         self.contexts.clear();
-        // A scale change during Render invalidates nodes, not the open
-        // recording scopes. They still close as the view stack unwinds.
-        let old = std::mem::take(&mut self.cache);
-        self.cache.recording_depth = old.recording_depth;
-        self.cache.claims = old.claims;
-        self.cache.changes = old.changes.wrapping_add(1);
+        self.cache = LayoutCache::default();
         self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
@@ -363,14 +259,25 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
-    /// Ends the frame: nodes that weren't requested during it are evicted.
+    /// Ends a full frame: nodes that weren't requested during it are evicted.
     pub(crate) fn clear(&mut self) {
-        self.cache.claims.clear();
-        self.cache.recording_depth = 0;
         self.cache
-            .evict_unrequested(&mut self.taffy, &mut self.contexts);
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, None);
         self.absolute_layouts.clear();
         self.computed_layouts.clear();
+    }
+
+    /// Ends a frame where reused cached views kept their layout nodes: evicts only
+    /// unrequested nodes from scopes requested this frame or explicitly dropped.
+    pub(crate) fn clear_dropping(&mut self, dropped: &[PathHash]) {
+        self.cache
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, Some(dropped));
+        self.absolute_layouts.clear();
+        self.computed_layouts.clear();
+    }
+
+    pub(crate) fn requested_scope_count(&self) -> usize {
+        self.cache.requested_scopes.len()
     }
 
     pub(crate) fn request_layout(
@@ -383,7 +290,6 @@ impl TaffyLayoutEngine {
     ) -> LayoutId {
         let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
         if self.contexts.remove(node_key(id)).is_some() {
-            self.cache.remeasures += 1;
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
         id.into()
@@ -430,7 +336,6 @@ impl TaffyLayoutEngine {
             false
         };
         if !reused {
-            self.cache.remeasures += 1;
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
         id.into()
@@ -450,8 +355,13 @@ impl TaffyLayoutEngine {
         let cache = &mut self.cache;
 
         let frame = cache.frame;
-        let path = scope;
-        let scope = cache.scopes.entry(scope).or_default();
+        let scope_hash = scope;
+        let scope = cache.scopes.entry(scope_hash).or_default();
+        if scope.frame != frame {
+            scope.frame = frame;
+            scope.requested = 0;
+            cache.requested_scopes.push(scope_hash);
+        }
         let ordinal = scope.requested;
         scope.requested += 1;
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
@@ -465,17 +375,14 @@ impl TaffyLayoutEngine {
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
-                    cache.changes += 1;
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
                 }
             }
             if !taffy.child_ids(id).eq(children.iter().copied()) {
-                cache.changes += 1;
                 taffy.set_children(id, children).expect(EXPECT_MESSAGE);
             }
             id
         } else {
-            cache.changes += 1;
             let style = LayoutStyle::new(style, rem_size, scale_factor);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
@@ -502,13 +409,6 @@ impl TaffyLayoutEngine {
             id
         };
 
-        if cache.recording_depth != 0 {
-            cache.claims.push(Claim {
-                scope: path,
-                ordinal,
-                node: id,
-            });
-        }
         cache.nodes[node_key(id)].frame = frame;
         id
     }
@@ -783,20 +683,32 @@ impl TaffyLayoutEngine {
     //    guaranteed.
     //
     // We apply absolute edge rounding for each element's outer box in
-    // post-layout rounding to preserve closure. Border and padding widths
-    // are not touched by post-layout rounding; they keep their pre-layout
-    // rounded value so that they remain stable under translation.
+    // post-layout rounding to preserve closure. Absolute border and padding
+    // lengths keep their pre-layout snapped values regardless of position.
     //
-    // This gives both closure and translation stability in the case that
-    // all local metrics are integer device-pixel lengths. Pre-layout
-    // rounding covers that in most cases. The exception is metrics
-    // resolved by layout relationships, such as percentages. Outer box
-    // edges will still close globally, and painted border widths are still
-    // snapped independently, but the raw content-box origin can carry a
-    // 1dp residual into descendants.
+    // The distance between snapped edges can nevertheless differ from
+    // the resolved padding by a device pixel. For example, -0.5 and 1.5
+    // snap to 0 and 1. Scroll containers and lists use these distances
+    // so their content bounds agree with the snapped positions of children.
 
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.absolute_layout(id, scale_factor).bounds
+    }
+
+    pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let far = origin + Point::from(Size::from(layout.size));
+        let padding = layout.padding;
+        let span = |start, end| {
+            Pixels((round_half_toward_zero(end) - round_half_toward_zero(start)) / scale_factor)
+        };
+        Edges {
+            top: span(origin.y, origin.y + padding.top),
+            right: span(far.x - padding.right, far.x),
+            bottom: span(far.y - padding.bottom, far.y),
+            left: span(origin.x, origin.x + padding.left),
+        }
     }
 
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
@@ -831,48 +743,56 @@ impl TaffyLayoutEngine {
 }
 
 impl LayoutCache {
-    fn claim(&mut self, claim: Claim) -> bool {
-        let Some(scope) = self.scopes.get_mut(&claim.scope) else {
-            return false;
-        };
-        if scope.requested != claim.ordinal || scope.nodes.get(claim.ordinal) != Some(&claim.node) {
-            return false;
-        }
-        let node = &mut self.nodes[node_key(claim.node)];
-        if node.frame == self.frame {
-            return false;
-        }
-        node.frame = self.frame;
-        scope.requested += 1;
-        true
-    }
-
     fn evict_unrequested(
         &mut self,
         taffy: &mut TaffyTree,
         contexts: &mut SecondaryMap<DefaultKey, NodeContext>,
+        dropped: Option<&[PathHash]>,
     ) {
         for id in self.free_nodes.drain(..) {
             self.nodes.remove(node_key(id));
             taffy.remove(id).expect(EXPECT_MESSAGE);
         }
 
+        let frame = self.frame;
         let free_nodes = &mut self.free_nodes;
-        self.scopes.retain(|_, scope| {
-            let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
-        });
-
-        // Prepainted branches can keep a parent alive after one of its children
-        // is discarded. Detach that edge and invalidate the parent before the
-        // child is recycled, just as when the parent requests new children.
-        for &id in &self.free_nodes {
-            if let Some(parent) = taffy.parent(id)
-                && self.nodes[node_key(parent)].frame == self.frame
-            {
-                taffy.remove_child(parent, id).expect(EXPECT_MESSAGE);
+        match dropped {
+            Some(dropped) => {
+                for scope_hash in self.requested_scopes.iter().chain(dropped) {
+                    let Some(scope) = self.scopes.get_mut(scope_hash) else {
+                        continue;
+                    };
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    if requested == 0 {
+                        self.scopes.remove(scope_hash);
+                    }
+                }
             }
+            None => {
+                self.scopes.retain(|_, scope| {
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    requested > 0
+                });
+            }
+        }
+        self.requested_scopes.clear();
+
+        // Every node an element requested this frame had its children set to nodes also
+        // requested this frame, so an unrequested node's parent is unrequested too (or it
+        // has none). Clearing their children therefore detaches all of them without
+        // touching the live tree. Measure functions can hold on to anything, so they're
+        // dropped now rather than when the node is reused or removed.
+        for &id in &self.free_nodes {
             contexts.remove(node_key(id));
             if taffy.child_count(id) > 0 {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);

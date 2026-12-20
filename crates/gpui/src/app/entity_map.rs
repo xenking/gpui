@@ -57,7 +57,6 @@ impl Display for EntityId {
 pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
     accessed_entities: RefCell<AccessedEntities>,
-    pub(crate) access_log: crate::fast::dependencies::EntityAccessLog,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
@@ -103,7 +102,6 @@ impl EntityMap {
                 frame: FxHashSet::default(),
                 scopes: Vec::new(),
             }),
-            access_log: Default::default(),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
@@ -157,7 +155,6 @@ impl EntityMap {
             .get_mut()
             .innermost()
             .insert(slot.entity_id);
-        self.note_access(slot.entity_id);
 
         let handle = slot.0;
         self.entities.insert(handle.entity_id, Box::new(entity));
@@ -212,7 +209,7 @@ impl EntityMap {
     /// recorded them are skipped, because the window would otherwise subscribe
     /// to them again after `App` has cleaned up their subscriptions, and
     /// nothing would clean those up.
-    pub(crate) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+    pub(super) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
         let ref_counts = self.ref_counts.read();
         self.accessed_entities.get_mut().innermost().extend(
             entities
@@ -222,7 +219,7 @@ impl EntityMap {
     }
 
     /// Clears the accessed entities and ends any scope left open.
-    pub(crate) fn clear_accessed(&mut self) {
+    pub(super) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.scopes.clear();
         accessed_entities.frame.clear();
@@ -249,7 +246,7 @@ impl EntityMap {
 
     /// Takes every entity accessed during the draw, to be handed back with
     /// [`Self::restore_accessed`].
-    pub(crate) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+    pub(super) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         debug_assert!(
             accessed_entities.scopes.is_empty(),
@@ -258,7 +255,7 @@ impl EntityMap {
         mem::take(&mut accessed_entities.frame)
     }
 
-    pub(crate) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
+    pub(super) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
         self.accessed_entities.get_mut().frame = entities;
     }
 
@@ -279,7 +276,6 @@ impl EntityMap {
                 for scope in &mut accessed_entities.scopes {
                     scope.remove(&entity_id);
                 }
-                self.access_log.forget(entity_id);
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
                 Some((entity_id, self.entities.remove(entity_id)?))
@@ -289,7 +285,6 @@ impl EntityMap {
 
     #[inline(never)]
     fn read_inner(&self, entity_id: EntityId) -> Option<&dyn Any> {
-        self.note_access(entity_id);
         self.accessed_entities
             .borrow_mut()
             .innermost()
@@ -299,7 +294,6 @@ impl EntityMap {
 
     #[inline(never)]
     fn lease_inner(&mut self, entity_id: EntityId) -> Option<Box<dyn Any>> {
-        self.note_update(entity_id);
         self.accessed_entities
             .get_mut()
             .innermost()
@@ -1272,17 +1266,10 @@ impl fmt::Debug for BacktraceFormatter {
                 && let Some(filename) = name.as_str()
             {
                 match filename {
-                    "test::run_test_in_process"
-                    | "gpui_scheduler::executor::spawn_local_with_source_location::impl$1::poll<core::pin::Pin<alloc::boxed::Box<dyn$<core::future::future::Future<assoc$<Output,enum2$<core::result::Result<workspace::OpenResult,anyhow::Error> > > > >,alloc::alloc::Global> > >" => {
-                        strip = true
-                    }
+                    "test::run_test_in_process" => break,
                     "gpui::app::entity_map::LeakDetector::handle_created" => {
                         strip = false;
                         continue;
-                    }
-                    "zed::main" => {
-                        strip = true;
-                        f.frame().backtrace_frame(frame)?;
                     }
                     _ => {}
                 }
@@ -1299,7 +1286,7 @@ impl fmt::Debug for BacktraceFormatter {
 
 #[cfg(test)]
 mod test {
-    use crate::EntityMap;
+    use super::EntityMap;
     use gpui_util::collections::FxHashSet;
 
     struct TestEntity {

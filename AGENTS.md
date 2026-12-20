@@ -16,10 +16,11 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
   release that ships the deprecation, not the removal version. For unreleased
   changes, use the planned next version and verify it at release time.
 - Put platform-specific helpers in the platform crate, not in `gpui`.
-- Add a [release note fragment](release_notes/README.md) for changes that
-  applications using GPUI could notice: public API, behavior, observable bug
-  fixes, platform support. Include nontrivial migration steps in the same
-  fragment. Run `./script/release-notes check`.
+- Add a [release note fragment](release_notes/README.md) for breaking changes,
+  noteworthy new features, observable behavior changes and bug fixes, or
+  changes to platform support or system requirements. Skip minor API additions
+  unless they give applications a noteworthy new capability. Include nontrivial
+  migration steps in the same fragment. Run `./script/release-notes check`.
 
 ## Platform backends
 
@@ -86,6 +87,11 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Tests and benchmarks
 
+- Prefer [shared platform tests](CONTRIBUTING.md#where-to-put-tests) for
+  behavior implemented by multiple backends, even when fixing only one.
+  Use the same inputs and assertions against each real implementation in
+  `crates/gpui_platform/tests/`, as in `text_system.rs`. Keep only private
+  implementation details and platform-specific guarantees in backend tests.
 - Put `#[cfg(test)]` modules at the end of the file, after all non-test code,
   not between the items they test.
 - When fixing a bug, write the regression test first and confirm it fails, then

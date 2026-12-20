@@ -222,7 +222,7 @@ impl EntityMap {
     }
 
     /// Clears the accessed entities and ends any scope left open.
-    pub(crate) fn clear_accessed(&mut self) {
+    pub(super) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.scopes.clear();
         accessed_entities.frame.clear();
@@ -249,7 +249,7 @@ impl EntityMap {
 
     /// Takes every entity accessed during the draw, to be handed back with
     /// [`Self::restore_accessed`].
-    pub(crate) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+    pub(super) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         debug_assert!(
             accessed_entities.scopes.is_empty(),
@@ -258,7 +258,7 @@ impl EntityMap {
         mem::take(&mut accessed_entities.frame)
     }
 
-    pub(crate) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
+    pub(super) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
         self.accessed_entities.get_mut().frame = entities;
     }
 
@@ -1299,7 +1299,7 @@ impl fmt::Debug for BacktraceFormatter {
 
 #[cfg(test)]
 mod test {
-    use crate::EntityMap;
+    use super::EntityMap;
     use gpui_util::collections::FxHashSet;
 
     struct TestEntity {

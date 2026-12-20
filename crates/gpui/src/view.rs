@@ -177,14 +177,8 @@ mod any_view {
         cx: &mut App,
     ) -> AnyElement {
         let view = view.clone().downcast::<V>().unwrap();
-        // Record the view's Render type name so the accessibility debug dump can
-        // attribute nodes to the view that produced them.
         #[cfg(debug_assertions)]
-        window
-            .a11y
-            .view_type_names
-            .insert(view.entity_id(), std::any::type_name::<V>());
-        cx.entities.render_next(view.entity_id());
+        window.record_a11y_view_type(view.entity_id(), std::any::type_name::<V>());
         view.update(cx, |view, cx| view.render(window, cx).into_any_element())
     }
 }
@@ -352,11 +346,11 @@ impl<V: View> Element for ViewElement<V> {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         #[cfg(feature = "profiler")]
-        let start = self.entity_id.map(|_| window.window_profiler.begin_view());
+        let start = self.entity_id.map(|_| window.begin_view_profile());
         let result = self.request_view_layout(id, window, cx);
         #[cfg(feature = "profiler")]
         if let Some(start) = start {
-            window.window_profiler.end_view(
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::RequestLayout,
@@ -375,11 +369,11 @@ impl<V: View> Element for ViewElement<V> {
         cx: &mut App,
     ) -> Self::PrepaintState {
         #[cfg(feature = "profiler")]
-        let start = self.entity_id.map(|_| window.window_profiler.begin_view());
+        let start = self.entity_id.map(|_| window.begin_view_profile());
         let result = self.prepaint_view(global_id, bounds, element, window, cx);
         #[cfg(feature = "profiler")]
         if let Some(start) = start {
-            window.window_profiler.end_view(
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::Prepaint,
@@ -399,11 +393,11 @@ impl<V: View> Element for ViewElement<V> {
         cx: &mut App,
     ) {
         #[cfg(feature = "profiler")]
-        let start = self.entity_id.map(|_| window.window_profiler.begin_view());
+        let start = self.entity_id.map(|_| window.begin_view_profile());
         self.paint_view(global_id, element, window, cx);
         #[cfg(feature = "profiler")]
         if let Some(start) = start {
-            window.window_profiler.end_view(
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::Paint,

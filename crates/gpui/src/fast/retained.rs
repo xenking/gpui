@@ -18,6 +18,7 @@
 
 use crate::fast::dependencies::{DependencyRecording, RecordedDependencies, RenderDependencies};
 use crate::fast::splice::{Prebuilt, Rebuild, Splice, SplicedPrepaint};
+use crate::key_dispatch::DispatchTree;
 use crate::taffy::Claim;
 use crate::window::{PaintIndex, PrepaintStateIndex};
 use crate::{
@@ -40,6 +41,7 @@ pub(crate) struct RetainedSubtrees {
 }
 
 pub(crate) struct RetainedSubtree {
+    pub(crate) groups: Vec<super::groups::Binding>,
     pub(crate) id: GlobalElementId,
     pub(crate) prepaint_range: Range<PrepaintStateIndex>,
     pub(crate) paint_range: Range<PaintIndex>,
@@ -138,6 +140,7 @@ pub(crate) struct OpenPaint {
 /// A window's state for drawing retained subtrees again, besides the records
 /// its frames hold.
 pub(crate) struct RetainedState {
+    pub(crate) groups: Vec<super::groups::Group>,
     /// The retained subtrees being built or painted, innermost last. An
     /// interaction inside one, a hover or a scroll, marks all of them to be
     /// built again.
@@ -172,6 +175,7 @@ pub(crate) struct RetainedState {
 impl RetainedState {
     pub(crate) fn new(cx: &App) -> Self {
         RetainedState {
+            groups: Vec::new(),
             ambient_reads: cx.ambient_reads(),
             subtree_stack: Vec::new(),
             dirty_subtrees: FxHashSet::default(),
@@ -347,29 +351,34 @@ impl RetainedSubtrees {
     /// Shifts the paint ranges of records copied along with a subtree drawn
     /// from last frame, now that it has been painted, and forgets those that
     /// were not.
-    pub(crate) fn finish_frame(&mut self) {
+    pub(crate) fn finish_frame(&mut self, dispatch: &mut DispatchTree) {
         debug_assert!(self.open.is_empty());
+        let mut cleared_through = 0;
         for index in 0..self.records.len() {
-            let PaintStatus::Pending { anchor } = self.records[index].paint else {
-                continue;
-            };
-            let shift = match &self.records[anchor].paint {
-                PaintStatus::Painted {
-                    source: Some(source),
-                } if anchor != index => Some((
-                    source.clone(),
-                    self.records[anchor].paint_range.start.clone(),
-                )),
-                _ => None,
-            };
-            let record = &mut self.records[index];
-            match shift {
-                Some((from, to)) => {
-                    record.paint_range = record.paint_range.start.shifted(&from, &to)
-                        ..record.paint_range.end.shifted(&from, &to);
-                    record.paint = PaintStatus::Painted { source: None };
+            match self.records[index].paint {
+                PaintStatus::Painted { .. } => continue,
+                PaintStatus::Pending { anchor } => {
+                    if anchor != index
+                        && let PaintStatus::Painted { source: Some(from) } =
+                            &self.records[anchor].paint
+                    {
+                        let to = &self.records[anchor].paint_range.start;
+                        let range = &self.records[index].paint_range;
+                        self.records[index].paint_range =
+                            range.start.shifted(from, to)..range.end.shifted(from, to);
+                        self.records[index].paint = PaintStatus::Painted { source: None };
+                        continue;
+                    }
+                    self.records[index].paint = PaintStatus::Unpainted;
                 }
-                None => record.paint = PaintStatus::Unpainted,
+                PaintStatus::Unpainted => {}
+            }
+            let range = &self.records[index].prepaint_range;
+            if range.end.dispatch_tree_index > cleared_through {
+                dispatch.clear_paint_state(
+                    range.start.dispatch_tree_index..range.end.dispatch_tree_index,
+                );
+                cleared_through = range.end.dispatch_tree_index;
             }
         }
     }
@@ -406,7 +415,8 @@ impl Window {
     /// drawn at `bounds` just as it was.
     pub(crate) fn retained_context_matches(&self, previous: usize, bounds: Bounds<Pixels>) -> bool {
         let context = &self.rendered_frame.retained.records[previous].context;
-        context.bounds == bounds
+        self.group_context_matches(previous)
+            && context.bounds == bounds
             && context.opacity.to_bits() == self.element_opacity.to_bits()
             && context.rem_size == self.rem_size()
             && context.content_mask == self.content_mask()
@@ -513,6 +523,7 @@ impl Window {
         layout_reused: bool,
         cx: &mut App,
     ) -> usize {
+        self.rebind_groups(previous);
         let (prepaint_range, layout_keys) = {
             let record = &self.rendered_frame.retained.records[previous];
             (record.prepaint_range.clone(), record.layout_keys.clone())
@@ -559,6 +570,7 @@ impl Window {
                         .shifted(&prepaint_range.start, &start)
             };
             target.push(RetainedSubtree {
+                groups: record.groups.clone(),
                 id: record.id.clone(),
                 prepaint_range,
                 paint_range: record.paint_range.clone(),
@@ -646,6 +658,7 @@ impl Window {
         let retained = &mut self.next_frame.retained;
         let index = (!retained.by_id.contains_key(id)).then(|| {
             let index = retained.push(RetainedSubtree {
+                groups: Vec::new(),
                 id: id.clone(),
                 prepaint_range: start.clone()..start,
                 paint_range: PaintIndex::default()..PaintIndex::default(),
@@ -951,7 +964,9 @@ impl Window {
             mem::take(&mut self.retained_state.subtrees_dirty_next_frame);
         self.retained_state.hover_dependencies.clear();
         self.retained_state.hover_reads.get_mut().clear();
-        self.next_frame.retained.finish_frame();
+        self.next_frame
+            .retained
+            .finish_frame(&mut self.next_frame.dispatch_tree);
     }
 }
 

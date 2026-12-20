@@ -222,6 +222,13 @@ impl Element for Div {
                 handle.set_children(Vec::new());
             }
             bounds.size
+        } else if crate::fast::div_content_bounds::can_skip(
+            &self.interactivity,
+            has_prepaint_listener,
+            window,
+            request_layout.child_layout_ids.len(),
+        ) {
+            bounds.size
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
